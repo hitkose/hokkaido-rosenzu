@@ -2,6 +2,7 @@
 import json,csv,math,collections,numpy as np,networkx as nx
 from scipy.spatial import cKDTree
 from common import RAW,BBOX,act,ln,edges
+from shinkansen import ROUTE as SK_ROUTE
 N=json.load(open(RAW+'N02-25_RailroadSection.geojson',encoding='utf-8'))['features']
 BB=BBOX
 segs=[]  # (op,name,coords)
@@ -44,7 +45,7 @@ cache={}
 def graph_for(key,filt):
   if key not in cache: cache[key]=build(filt)
   return cache[key]
-def route(G,T,keys,pa,pb):
+def route(G,T,keys,pa,pb,lim=1.6):
   comp=G.graph.get('comp')
   if comp is None:
     comp={};[comp.update({n:i for n in c}) for i,c in enumerate(nx.connected_components(G))];G.graph['comp']=comp
@@ -54,7 +55,7 @@ def route(G,T,keys,pa,pb):
   for tot,i,j in cand[:6]:
     path=nx.shortest_path(G,keys[i],keys[j],weight='weight')
     L=sum(math.dist(path[m],path[m+1]) for m in range(len(path)-1))+tot
-    if L<=max(1.6*s,s+0.6): return [pa]+[list(p) for p in path]+[pb]
+    if L<=max(lim*s,s+0.6): return [pa]+[list(p) for p in path]+[pb]
   return None
 def trim(r):
   """駅の座標から最寄りの線路までを直線で継ぎ足すのをやめ、線路上で駅に最も近い点から始めて最も近い点で終える。
@@ -79,6 +80,11 @@ def dp(pts,eps=0.004):
   d=pdist(P,np.repeat(a[None],len(P),0),np.repeat(b[None],len(P),0));i=int(d.argmax())
   if d[i]<eps: return [pts[0],pts[-1]]
   return dp(pts[:i+2],eps)[:-1]+dp(pts[i+1:],eps)
+VIA={}
+import os
+if os.path.exists('data/via_points.csv'):
+  for row in csv.DictReader(l for l in open('data/via_points.csv',encoding='utf-8') if not l.startswith('#')):
+    VIA.setdefault((row['路線名'],row['駅1'],row['駅2']),[]).append((float(row['緯度']),float(row['経度'])))
 geo={};anchor={};stats=collections.Counter()  # anchor: 駅コード → 線路上の駅の位置（km）
 for l,es in edges.items():
   co=ln[l]['company_cd'];ops=OPS.get(co)
@@ -91,13 +97,23 @@ for l,es in edges.items():
     d=pdist(np.repeat(P,len(A),0),A,B)
     for nm in {NM[i] for i in np.where(d<0.12)[0]}: cnt[nm]+=1
   names=frozenset(n for n,v in cnt.items() if v>=max(2,0.25*len(cs)) or (len(cs)<=3 and v>=1))
+  if l in SK_ROUTE: names=frozenset([SK_ROUTE[l]])   # 新幹線は新幹線の線路だけを使う
   g1=graph_for((tuple(ops),names),lambda op,nm,ops=ops,names=names:op in ops and nm in names) if names else None
   g2=graph_for((tuple(ops),None),lambda op,nm,ops=ops:op in ops)
   rs={};ends=collections.defaultdict(list)
   for a,b in es:
     pa=xy(float(act[a]['lon']),float(act[a]['lat']));pb=xy(float(act[b]['lon']),float(act[b]['lat']))
-    r=route(*g1,pa,pb) if g1 else None;src='name'
-    if r is None: r=route(*g2,pa,pb);src='op'
+    # 経由点（data/via_points.csv。スイッチバックの信号場など）があれば、駅→経由点→…→駅 の順にたどる
+    key=(ln[l]['line_name'],act[a]['station_name'],act[b]['station_name']);vs=VIA.get(key)
+    if vs is None and (key[0],key[2],key[1]) in VIA: vs=VIA[(key[0],key[2],key[1])][::-1]
+    pts=[pa]+[xy(lo,la) for la,lo in (vs or [])]+[pb];r=[];src='via' if vs else 'name'
+    for p,q in zip(pts,pts[1:]):
+      rr=route(*g1,p,q) if g1 else None
+      if rr is None: rr=route(*g2,p,q);src='op' if not vs else src
+      # 最後の手段: その路線自身の線路だけなら、直線距離の3倍まで遠回りを認める（急なカーブ・山岳路線）
+      if rr is None and g1: rr=route(*g1,p,q,lim=3.0);src='name_long' if not vs else src
+      if rr is None: r=None;break
+      r+=rr if not r else rr[1:]
     if r is None: stats['straight']+=1;continue
     stats[src]+=1
     r,da,db=trim(r)
