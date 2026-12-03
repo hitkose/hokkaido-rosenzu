@@ -11,7 +11,8 @@ for f in N:
   if any(BB[0]<x<BB[2] and BB[1]<y<BB[3] for x,y in co):
     segs.append((f['properties']['N02_004'],f['properties']['N02_003'],co))
 K=math.cos(43.06*math.pi/180)  # 距離計算の基準緯度（札幌付近）
-def xy(lo,la): return ((lo-141.35)*K*111.32,(la-43.06)*110.57)  # km
+LAT0,LON0=43.06,141.35   # 距離計算の基準点
+def xy(lo,la): return ((lo-LON0)*K*111.32,(la-LAT0)*110.57)  # km
 # 駅データ.jp の事業者コード → 国土数値情報の事業者名（N02_004）
 OPS={'1':['北海道旅客鉄道'],'101':['札幌市'],'102':['函館市'],'248':['道南いさりび鉄道','北海道旅客鉄道'],'252':['一般社団法人札幌市交通事業振興公社','札幌市']}
 # segment arrays per op for nearest-name detection
@@ -168,6 +169,27 @@ for l,es in edges.items():
     r=[anchor[a]]+list(r[1:-1])+[anchor[b]]
     r=dp(dejog(despike([tuple(p) for p in r])))
     geo[f'{l}|{a}|{b}']=[[round(43.06+y/110.57,5),round(141.35+x/(K*111.32),5)] for x,y in r]
+# 直通運転の路線（data/through.csv）は、駅で2つの路線の線の端を同じ点にそろえる
+if os.path.exists('data/through.csv'):
+  import re as _re2
+  nm=lambda n:_re2.sub(r'[〈（(].*?[〉）)]','',n).replace('ヶ','ケ').strip()
+  bycode={}
+  for row in csv.DictReader(l for l in open('data/through.csv',encoding='utf-8') if not l.startswith('#')):
+    cs=[]
+    for ln_name in (row['路線1'],row['路線2']):
+      c=[c for c,s_ in act.items() if nm(s_['station_name'])==nm(row['駅名']) and _lname(s_['line_cd'])==ln_name and c in anchor] if any(_lname(l)==ln_name for l in edges) else []
+      cs+=c[:1]
+    if len(cs)<2: print('through: not found',row);continue
+    pts=[bycode.get(c,anchor[c]) for c in cs]
+    m=(sum(p[0] for p in pts)/len(pts),sum(p[1] for p in pts)/len(pts))
+    for c in cs: bycode[c]=m
+  ll=lambda p:[round(LAT0+p[1]/110.57,5),round(LON0+p[0]/(K*111.32),5)]
+  for key,v in geo.items():
+    l,a,b=key.split('|')
+    if a in bycode: v[0]=ll(bycode[a])
+    if b in bycode: v[-1]=ll(bycode[b])
+  for c,m in bycode.items(): anchor[c]=m
+  stats['through']=len(bycode)
 print(stats,sum(len(v) for v in geo.values()))
 json.dump(geo,open('build/geo.json','w',encoding='utf-8'),ensure_ascii=False,separators=(',',':'))
 # 駅の位置（線路上）。build.py が駅の丸の位置と、線形がない区間の端に使う
